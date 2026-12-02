@@ -178,6 +178,8 @@ public class FluxQuery extends AbstractQuery implements RunnableTask<AbstractQue
             runContext.metric(Counter.of("records", results.size()));
 
             return handleFetchType(runContext, results);
+        } catch (RuntimeException e) {
+            throw InfluxDBConnection.translate(e);
         }
     }
 }

@@ -56,8 +56,10 @@ class InfluxDBProxyTest {
         try (var proxy = TestProxy.start("proxy-user", "proxy-pass")) {
             var query = query(proxyConfig(proxy.port(), "proxy-user", "wrong"));
 
-            assertThrows(Exception.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+            var ex = assertThrows(IllegalStateException.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
 
+            assertThat(ex.getMessage(), is("Proxy authentication failed (HTTP 407): check connection.proxy.username and connection.proxy.password"));
+            assertThat(ex.getCause(), instanceOf(com.influxdb.exceptions.InfluxException.class));
             // initial challenge + one authenticated retry, then OkHttp gives up
             assertThat(proxy.requestCount(), is(2));
         }

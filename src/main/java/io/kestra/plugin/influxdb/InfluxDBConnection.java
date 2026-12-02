@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit;
 import com.influxdb.client.InfluxDBClient;
 import com.influxdb.client.InfluxDBClientFactory;
 import com.influxdb.client.InfluxDBClientOptions;
+import com.influxdb.exceptions.InfluxException;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
@@ -126,5 +127,17 @@ public class InfluxDBConnection {
                 ? null
                 : response.request().newBuilder().header("Proxy-Authorization", credentials).build());
         }
+    }
+
+    static RuntimeException translate(RuntimeException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof InfluxException influx && influx.status() == 407) {
+                return new IllegalStateException(
+                    "Proxy authentication failed (HTTP 407): check connection.proxy.username and connection.proxy.password",
+                    e
+                );
+            }
+        }
+        return e;
     }
 }

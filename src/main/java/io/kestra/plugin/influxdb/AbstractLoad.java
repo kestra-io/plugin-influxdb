@@ -111,6 +111,8 @@ public abstract class AbstractLoad extends AbstractTask implements RunnableTask<
             return Output.builder()
                 .recordCount(count.get())
                 .build();
+        } catch (RuntimeException e) {
+            throw InfluxDBConnection.translate(e);
         }
     }
 
