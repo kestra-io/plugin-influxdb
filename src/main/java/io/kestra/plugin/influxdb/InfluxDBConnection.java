@@ -4,6 +4,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import com.influxdb.client.InfluxDBClient;
@@ -128,8 +132,7 @@ public class InfluxDBConnection {
             var rPassword = runContext.render(proxy.getPassword()).as(String.class).orElse("");
             var credentials = Credentials.basic(rUsername, rPassword);
 
-            // Plain-HTTP requests are sent to the proxy, so authenticate up front; HTTPS requests travel inside the tunnel
-            // (or after a redirect) and must never carry proxy credentials to the InfluxDB server.
+            // Plain HTTP authenticates up front; HTTPS must never carry proxy credentials to the InfluxDB server
             okHttpClient.addNetworkInterceptor(chain -> {
                 var request = chain.request();
                 var builder = request.newBuilder();
@@ -153,16 +156,25 @@ public class InfluxDBConnection {
     }
 
     RuntimeException translate(RuntimeException e) {
-        for (Throwable t = e; t != null; t = t.getCause()) {
-            var proxyRejected = t instanceof InfluxException influx && (influx.status() == 407 || String.valueOf(influx.getMessage()).contains("HTTP_PROXY_AUTH (407)"));
-            var tunnelRejected = proxy != null && t instanceof IOException && "Failed to authenticate with proxy".equals(t.getMessage());
-            if (proxyRejected || tunnelRejected) {
-                var hint = proxy != null
-                    ? "check connection.proxy.username and connection.proxy.password"
-                    : "the proxy is not configured on the task (for example a JVM or system proxy): set connection.proxy or fix that proxy";
-                return new IllegalStateException("Proxy authentication failed (HTTP 407): " + hint, e);
-            }
+        if (isProxyRejection(e, Collections.newSetFromMap(new IdentityHashMap<>()))) {
+            var hint = proxy != null
+                ? "check connection.proxy.username and connection.proxy.password"
+                : "the proxy is not configured on the task (for example a JVM or system proxy): set connection.proxy or fix that proxy";
+            return new IllegalStateException("Proxy authentication failed (HTTP 407): " + hint, e);
         }
         return e;
+    }
+
+    // OkHttp attaches the CONNECT failure as a suppressed exception when the proxy host resolves to several addresses
+    private boolean isProxyRejection(Throwable t, Set<Throwable> seen) {
+        if (t == null || !seen.add(t)) {
+            return false;
+        }
+        var proxyRejected = t instanceof InfluxException influx && (influx.status() == 407 || String.valueOf(influx.getMessage()).contains("HTTP_PROXY_AUTH (407)"));
+        var tunnelRejected = proxy != null && t instanceof IOException && "Failed to authenticate with proxy".equals(t.getMessage());
+        if (proxyRejected || tunnelRejected || isProxyRejection(t.getCause(), seen)) {
+            return true;
+        }
+        return Arrays.stream(t.getSuppressed()).anyMatch(suppressed -> isProxyRejection(suppressed, seen));
     }
 }
