@@ -1,0 +1,193 @@
+package io.kestra.plugin.influxdb;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import org.junit.jupiter.api.Test;
+
+import com.google.common.collect.ImmutableMap;
+import com.sun.net.httpserver.HttpServer;
+
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
+import io.kestra.core.junit.annotations.KestraTest;
+import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.common.FetchType;
+import io.kestra.core.runners.RunContextFactory;
+
+import jakarta.inject.Inject;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+@KestraTest
+class InfluxDBProxyTest {
+    private static final String FLUX_CSV_RESPONSE = """
+        #datatype,string,long,dateTime:RFC3339,double
+        #group,false,false,true,false
+        #default,_result,,,
+        ,result,table,_time,_value
+        ,_result,0,2020-01-01T00:00:00Z,1
+        """;
+    private static final String UNREACHABLE_URL = "http://influxdb.invalid:8086";
+
+    @Inject
+    private RunContextFactory runContextFactory;
+
+    @Test
+    void shouldAuthenticateAgainstProxy() throws Exception {
+        try (var proxy = TestProxy.start("proxy-user", "proxy-pass")) {
+            var output = query(proxyConfig(proxy.port(), "proxy-user", "proxy-pass")).run(runContextFactory.of(ImmutableMap.of()));
+
+            var expected = "Basic " + Base64.getEncoder().encodeToString("proxy-user:proxy-pass".getBytes(StandardCharsets.UTF_8));
+            assertThat(output.getSize(), is(1));
+            assertThat(proxy.authorizations(), hasItem(expected));
+            assertThat(proxy.authorizations().getLast(), is(expected));
+        }
+    }
+
+    @Test
+    void shouldFailWithoutLoopWhenProxyCredentialsAreWrong() throws Exception {
+        try (var proxy = TestProxy.start("proxy-user", "proxy-pass")) {
+            var query = query(proxyConfig(proxy.port(), "proxy-user", "wrong"));
+
+            assertThrows(Exception.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+
+            // initial challenge + one authenticated retry, then OkHttp gives up
+            assertThat(proxy.requestCount(), is(2));
+        }
+    }
+
+    @Test
+    void shouldNotUseProxyWhenNotConfigured() throws Exception {
+        try (var proxy = TestProxy.start("proxy-user", "proxy-pass")) {
+            var query = query(null);
+
+            assertThrows(Exception.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+
+            assertThat(proxy.requestCount(), is(0));
+        }
+    }
+
+    @Test
+    void shouldRejectAddressWithoutType() {
+        var proxy = ProxyConfiguration.builder().address(Property.ofValue("localhost")).port(Property.ofValue(3128)).build();
+
+        var ex = assertThrows(IllegalArgumentException.class, () -> query(proxy).run(runContextFactory.of(ImmutableMap.of())));
+
+        assertThat(ex.getMessage(), containsString("connection.proxy.type must be HTTP or SOCKS"));
+    }
+
+    @Test
+    void shouldRejectMissingPort() {
+        var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).address(Property.ofValue("localhost")).build();
+
+        var ex = assertThrows(IllegalArgumentException.class, () -> query(proxy).run(runContextFactory.of(ImmutableMap.of())));
+
+        assertThat(ex.getMessage(), containsString("connection.proxy.port is required"));
+    }
+
+    @Test
+    void shouldRejectSocksWithCredentials() {
+        var proxy = ProxyConfiguration.builder()
+            .type(Property.ofValue(Proxy.Type.SOCKS))
+            .address(Property.ofValue("localhost"))
+            .port(Property.ofValue(1080))
+            .username(Property.ofValue("user"))
+            .password(Property.ofValue("secret-password"))
+            .build();
+
+        var ex = assertThrows(IllegalArgumentException.class, () -> query(proxy).run(runContextFactory.of(ImmutableMap.of())));
+
+        assertThat(ex.getMessage(), containsString("SOCKS"));
+        assertThat(ex.getMessage(), not(containsString("secret-password")));
+    }
+
+    private static ProxyConfiguration proxyConfig(int port, String username, String password) {
+        return ProxyConfiguration.builder()
+            .type(Property.ofValue(Proxy.Type.HTTP))
+            .address(Property.ofValue("localhost"))
+            .port(Property.ofValue(port))
+            .username(Property.ofValue(username))
+            .password(Property.ofValue(password))
+            .build();
+    }
+
+    private static FluxQuery query(ProxyConfiguration proxy) {
+        return FluxQuery.builder()
+            .connection(
+                InfluxDBConnection.builder()
+                    .url(Property.ofValue(UNREACHABLE_URL))
+                    .token(Property.ofValue("my-token"))
+                    .proxy(proxy)
+                    .build()
+            )
+            .org(Property.ofValue("my-org"))
+            .query(Property.ofValue("from(bucket: \"test-bucket\") |> range(start: -1h) |> limit(n: 1)"))
+            .fetchType(Property.ofValue(FetchType.FETCH))
+            .build();
+    }
+
+    private static final class TestProxy implements AutoCloseable {
+        private final HttpServer server;
+        private final List<String> authorizations = new CopyOnWriteArrayList<>();
+        private final List<String> requests = new CopyOnWriteArrayList<>();
+
+        private TestProxy(HttpServer server) {
+            this.server = server;
+        }
+
+        static TestProxy start(String username, String password) throws IOException {
+            var expected = "Basic " + Base64.getEncoder().encodeToString((username + ":" + password).getBytes(StandardCharsets.UTF_8));
+            var httpServer = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            var proxy = new TestProxy(httpServer);
+            httpServer.createContext("/", exchange -> {
+                try {
+                    exchange.getRequestBody().readAllBytes();
+                    proxy.requests.add(exchange.getRequestURI().toString());
+                    var header = exchange.getRequestHeaders().getFirst("Proxy-Authorization");
+                    if (header != null) {
+                        proxy.authorizations.add(header);
+                    }
+
+                    if (!expected.equals(header)) {
+                        exchange.getResponseHeaders().add("Proxy-Authenticate", "Basic realm=\"test\"");
+                        exchange.sendResponseHeaders(407, -1);
+                        return;
+                    }
+
+                    var body = FLUX_CSV_RESPONSE.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add("Content-Type", "application/csv; charset=utf-8");
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                } finally {
+                    exchange.close();
+                }
+            });
+            httpServer.start();
+            return proxy;
+        }
+
+        int port() {
+            return server.getAddress().getPort();
+        }
+
+        List<String> authorizations() {
+            return authorizations;
+        }
+
+        int requestCount() {
+            return requests.size();
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
+    }
+}
