@@ -38,6 +38,33 @@ import lombok.experimental.SuperBuilder;
 @Plugin(
     examples = {
         @Example(
+            title = "Query InfluxDB through an HTTP proxy with Basic authentication.",
+            full = true,
+            code = """
+                id: influxdb_flux_query_proxy
+                namespace: company.team
+
+                tasks:
+                  - id: query_influxdb
+                    type: io.kestra.plugin.influxdb.FluxQuery
+                    connection:
+                      url: "{{ secret('INFLUXDB_URL') }}"
+                      token: "{{ secret('INFLUXDB_TOKEN') }}"
+                      proxy:
+                        type: HTTP
+                        address: proxy.example.com
+                        port: 3128
+                        username: proxy-user
+                        password: "{{ secret('PROXY_PASSWORD') }}"
+                    org: "my-org"
+                    query: |
+                      from(bucket: "my-bucket")
+                        |> range(start: -1h)
+                        |> yield()
+                    fetchType: FETCH
+                """
+        ),
+        @Example(
             title = "Query data from InfluxDB and store as ION file",
             full = true,
             code = """
@@ -151,6 +178,8 @@ public class FluxQuery extends AbstractQuery implements RunnableTask<AbstractQue
             runContext.metric(Counter.of("records", results.size()));
 
             return handleFetchType(runContext, results);
+        } catch (RuntimeException e) {
+            throw connection.translate(e);
         }
     }
 }

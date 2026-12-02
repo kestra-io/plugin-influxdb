@@ -108,6 +108,8 @@ public class Write extends AbstractTask implements RunnableTask<Write.Output> {
             return Output.builder()
                 .recordCount(lineCount)
                 .build();
+        } catch (RuntimeException e) {
+            throw connection.translate(e);
         }
     }
 

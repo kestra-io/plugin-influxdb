@@ -146,6 +146,8 @@ public class InfluxQLQuery extends AbstractQuery implements RunnableTask<Abstrac
             runContext.metric(Counter.of("records", results.size()));
 
             return handleFetchType(runContext, results);
+        } catch (RuntimeException e) {
+            throw connection.translate(e);
         }
     }
 }
