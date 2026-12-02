@@ -163,6 +163,27 @@ class InfluxDBProxyTest {
     }
 
     @Test
+    void shouldLeaveUnrelatedErrorsUntranslated() {
+        var withoutProxy = InfluxDBConnection.builder()
+            .url(Property.ofValue(UNREACHABLE_URL))
+            .token(Property.ofValue("my-token"))
+            .build();
+        var withProxy = InfluxDBConnection.builder()
+            .url(Property.ofValue(UNREACHABLE_URL))
+            .token(Property.ofValue("my-token"))
+            .proxy(proxyConfig(3128, "proxy-user", "pass"))
+            .build();
+
+        var nonProxyInflux = new InfluxException("unauthorized");
+        var tunnelWithoutProxyConfig = new IllegalStateException("connect failed", new IOException("Failed to authenticate with proxy"));
+        var plain = new RuntimeException("boom");
+
+        assertThat(withProxy.translate(nonProxyInflux), sameInstance(nonProxyInflux));
+        assertThat(withoutProxy.translate(tunnelWithoutProxyConfig), sameInstance(tunnelWithoutProxyConfig));
+        assertThat(withProxy.translate(plain), sameInstance(plain));
+    }
+
+    @Test
     void shouldRejectProxyWithoutAddress() {
         var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).port(Property.ofValue(3128)).build();
 
