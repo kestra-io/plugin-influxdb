@@ -1,16 +1,24 @@
 package io.kestra.plugin.influxdb;
 
 import java.io.IOException;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
 import com.google.common.collect.ImmutableMap;
+import com.influxdb.exceptions.InfluxException;
 import com.sun.net.httpserver.HttpServer;
 
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
@@ -46,8 +54,8 @@ class InfluxDBProxyTest {
 
             var expected = "Basic " + Base64.getEncoder().encodeToString("proxy-user:proxy-pass".getBytes(StandardCharsets.UTF_8));
             assertThat(output.getSize(), is(1));
-            assertThat(proxy.authorizations(), hasItem(expected));
-            assertThat(proxy.authorizations().getLast(), is(expected));
+            assertThat(proxy.authorizations(), contains(expected));
+            assertThat(proxy.requestCount(), is(1));
         }
     }
 
@@ -59,20 +67,94 @@ class InfluxDBProxyTest {
             var ex = assertThrows(IllegalStateException.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
 
             assertThat(ex.getMessage(), is("Proxy authentication failed (HTTP 407): check connection.proxy.username and connection.proxy.password"));
-            assertThat(ex.getCause(), instanceOf(com.influxdb.exceptions.InfluxException.class));
-            // initial challenge + one authenticated retry, then OkHttp gives up
-            assertThat(proxy.requestCount(), is(2));
+            assertThat(ex.getCause(), instanceOf(InfluxException.class));
+            assertThat(proxy.requestCount(), is(1));
         }
     }
 
     @Test
-    void shouldNotUseProxyWhenNotConfigured() throws Exception {
+    void shouldSendDirectRequestWithoutProxyAuthorizationWhenNotConfigured() throws Exception {
+        try (var server = TestProxy.start("proxy-user", "proxy-pass")) {
+            var query = query("http://localhost:" + server.port(), null);
+
+            var ex = assertThrows(IllegalStateException.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+
+            assertThat(ex.getMessage(), containsString("not configured on the task"));
+            assertThat(server.requestCount(), is(1));
+            assertThat(server.authorizations(), empty());
+        }
+    }
+
+    @Test
+    void shouldRenderTemplatedProxyProperties() throws Exception {
         try (var proxy = TestProxy.start("proxy-user", "proxy-pass")) {
-            var query = query(null);
+            var config = ProxyConfiguration.builder()
+                .type(Property.ofValue(Proxy.Type.HTTP))
+                .address(Property.ofExpression("{{ proxyHost }}"))
+                .port(Property.ofExpression("{{ proxyPort }}"))
+                .username(Property.ofExpression("{{ proxyUser }}"))
+                .password(Property.ofExpression("{{ proxyPassword }}"))
+                .build();
+            var variables = Map.<String, Object> of("proxyHost", "localhost", "proxyPort", proxy.port(), "proxyUser", "proxy-user", "proxyPassword", "proxy-pass");
 
-            assertThrows(Exception.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+            var output = query(config).run(runContextFactory.of(variables));
 
-            assertThat(proxy.requestCount(), is(0));
+            assertThat(output.getSize(), is(1));
+            assertThat(proxy.requestCount(), is(1));
+        }
+    }
+
+    @Test
+    void shouldFailCleanlyWhenConnectTunnelCredentialsAreWrong() throws Exception {
+        try (var server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            var connects = new AtomicInteger();
+            var thread = Thread.ofVirtual().start(() -> {
+                while (!server.isClosed()) {
+                    try {
+                        var socket = server.accept();
+                        Thread.ofVirtual().start(() -> rejectConnects(socket, connects));
+                    } catch (IOException e) {
+                        return;
+                    }
+                }
+            });
+
+            var query = query("https://influxdb.invalid:8086", proxyConfig(server.getLocalPort(), "proxy-user", "wrong"));
+
+            var ex = assertThrows(IllegalStateException.class, () -> query.run(runContextFactory.of(ImmutableMap.of())));
+
+            assertThat(ex.getMessage(), containsString("check connection.proxy.username and connection.proxy.password"));
+            assertThat(connects.get(), lessThanOrEqualTo(2));
+            server.close();
+            thread.join();
+        }
+    }
+
+    @Test
+    void shouldRejectProxyWithoutAddress() {
+        var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).port(Property.ofValue(3128)).build();
+
+        var ex = assertThrows(IllegalArgumentException.class, () -> query(proxy).run(runContextFactory.of(ImmutableMap.of())));
+
+        assertThat(ex.getMessage(), containsString("connection.proxy.address is required"));
+    }
+
+    private static void rejectConnects(Socket socket, AtomicInteger connects) {
+        try (socket) {
+            var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+            var out = socket.getOutputStream();
+            while (reader.readLine() != null) {
+                String line;
+                while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                    // headers are irrelevant: this proxy always rejects
+                }
+                connects.incrementAndGet();
+                out.write("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n"
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            }
+        } catch (IOException e) {
+            // client closed the connection
         }
     }
 
@@ -121,10 +203,14 @@ class InfluxDBProxyTest {
     }
 
     private static FluxQuery query(ProxyConfiguration proxy) {
+        return query(UNREACHABLE_URL, proxy);
+    }
+
+    private static FluxQuery query(String url, ProxyConfiguration proxy) {
         return FluxQuery.builder()
             .connection(
                 InfluxDBConnection.builder()
-                    .url(Property.ofValue(UNREACHABLE_URL))
+                    .url(Property.ofValue(url))
                     .token(Property.ofValue("my-token"))
                     .proxy(proxy)
                     .build()

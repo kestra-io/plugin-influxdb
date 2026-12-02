@@ -147,7 +147,7 @@ public class InfluxQLQuery extends AbstractQuery implements RunnableTask<Abstrac
 
             return handleFetchType(runContext, results);
         } catch (RuntimeException e) {
-            throw InfluxDBConnection.translate(e);
+            throw connection.translate(e);
         }
     }
 }

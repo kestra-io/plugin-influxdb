@@ -109,7 +109,7 @@ public class Write extends AbstractTask implements RunnableTask<Write.Output> {
                 .recordCount(lineCount)
                 .build();
         } catch (RuntimeException e) {
-            throw InfluxDBConnection.translate(e);
+            throw connection.translate(e);
         }
     }
 

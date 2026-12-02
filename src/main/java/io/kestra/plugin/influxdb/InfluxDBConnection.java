@@ -1,5 +1,6 @@
 package io.kestra.plugin.influxdb;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.time.Duration;
@@ -99,20 +100,24 @@ public class InfluxDBConnection {
             return;
         }
 
-        var rAddress = runContext.render(proxy.getAddress()).as(String.class).orElse(null);
-        if (rAddress == null || rAddress.isBlank()) {
+        var rAddress = runContext.render(proxy.getAddress()).as(String.class).filter(a -> !a.isBlank()).orElse(null);
+        var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
+        var rPort = runContext.render(proxy.getPort()).as(Integer.class).orElse(null);
+        var rUsername = runContext.render(proxy.getUsername()).as(String.class).orElse(null);
+
+        if (rAddress == null) {
+            if (rType != Proxy.Type.DIRECT || rPort != null || rUsername != null) {
+                throw new IllegalArgumentException("connection.proxy.address is required when connection.proxy.type, port or username is set: refusing to connect directly");
+            }
             return;
         }
 
-        var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
         if (rType == Proxy.Type.DIRECT) {
             throw new IllegalArgumentException("connection.proxy.type must be HTTP or SOCKS when connection.proxy.address is set");
         }
-
-        var rPort = runContext.render(proxy.getPort()).as(Integer.class)
-            .orElseThrow(() -> new IllegalArgumentException("connection.proxy.port is required when connection.proxy.address is set"));
-        var rUsername = runContext.render(proxy.getUsername()).as(String.class).orElse(null);
-
+        if (rPort == null) {
+            throw new IllegalArgumentException("connection.proxy.port is required when connection.proxy.address is set");
+        }
         if (rUsername != null && rType == Proxy.Type.SOCKS) {
             throw new IllegalArgumentException("connection.proxy.username is not supported with a SOCKS proxy: use type HTTP for an authenticated proxy");
         }
@@ -122,20 +127,40 @@ public class InfluxDBConnection {
         if (rUsername != null) {
             var rPassword = runContext.render(proxy.getPassword()).as(String.class).orElse("");
             var credentials = Credentials.basic(rUsername, rPassword);
-            // returning null on a retried request stops the loop when credentials are wrong
-            okHttpClient.proxyAuthenticator((route, response) -> response.request().header("Proxy-Authorization") != null
-                ? null
-                : response.request().newBuilder().header("Proxy-Authorization", credentials).build());
+
+            // Plain-HTTP requests are sent to the proxy, so authenticate up front; HTTPS requests travel inside the tunnel
+            // (or after a redirect) and must never carry proxy credentials to the InfluxDB server.
+            okHttpClient.addNetworkInterceptor(chain -> {
+                var request = chain.request();
+                var builder = request.newBuilder();
+                if (request.isHttps()) {
+                    builder.removeHeader("Proxy-Authorization");
+                } else {
+                    builder.header("Proxy-Authorization", credentials);
+                }
+                return chain.proceed(builder.build());
+            });
+
+            // Only the CONNECT tunnel handshake needs a challenge response; returning null on a retry stops the loop on wrong credentials
+            okHttpClient.proxyAuthenticator((route, response) -> {
+                var request = response.request();
+                if (!"CONNECT".equals(request.method()) || request.header("Proxy-Authorization") != null) {
+                    return null;
+                }
+                return request.newBuilder().header("Proxy-Authorization", credentials).build();
+            });
         }
     }
 
-    static RuntimeException translate(RuntimeException e) {
+    RuntimeException translate(RuntimeException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
-            if (t instanceof InfluxException influx && influx.status() == 407) {
-                return new IllegalStateException(
-                    "Proxy authentication failed (HTTP 407): check connection.proxy.username and connection.proxy.password",
-                    e
-                );
+            var proxyRejected = t instanceof InfluxException influx && (influx.status() == 407 || String.valueOf(influx.getMessage()).contains("HTTP_PROXY_AUTH (407)"));
+            var tunnelRejected = proxy != null && t instanceof IOException && "Failed to authenticate with proxy".equals(t.getMessage());
+            if (proxyRejected || tunnelRejected) {
+                var hint = proxy != null
+                    ? "check connection.proxy.username and connection.proxy.password"
+                    : "the proxy is not configured on the task (for example a JVM or system proxy): set connection.proxy or fix that proxy";
+                return new IllegalStateException("Proxy authentication failed (HTTP 407): " + hint, e);
             }
         }
         return e;

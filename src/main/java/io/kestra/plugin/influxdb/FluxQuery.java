@@ -179,7 +179,7 @@ public class FluxQuery extends AbstractQuery implements RunnableTask<AbstractQue
 
             return handleFetchType(runContext, results);
         } catch (RuntimeException e) {
-            throw InfluxDBConnection.translate(e);
+            throw connection.translate(e);
         }
     }
 }
